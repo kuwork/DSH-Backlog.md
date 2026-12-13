@@ -4,7 +4,7 @@
  * Owns one `backlog browser` child process per workspace, allocates a loopback
  * port per workspace so several workspaces can run at once, and exposes the
  * whole lifecycle to the Client half through four endpoints on its own `/backlog`
- * HTTP route (same-origin JSON, authenticated by Connection's admission):
+ * HTTP route (same-origin JSON, authenticated by the Web carrier's route policy):
  *
  *   inspect  { cwd }            -> { cwd, initialized, configPath, running, port, url }
  *   status   { cwd }            -> same as inspect (cheap, no spawn)
@@ -27,8 +27,9 @@ import path from 'node:path'
 export const name = 'dsh-backlog.md'
 
 /**
- * Services this plugin needs before `apply` runs. `webServer` hosts the channel's
- * physical route; `connection` owns its authentication and envelope.
+ * Services this plugin needs before `apply` runs: `webServer` hosts the channel's
+ * physical route, `subprocess` runs the `backlog` CLI, and `connection` admits
+ * requests on a DSH release whose Web carrier does not authenticate routes.
  */
 export const inject = ['subprocess', 'connection', 'webServer']
 
@@ -692,26 +693,83 @@ function readBody(request) {
 /**
  * Serve one `/backlog/<endpoint>` call.
  *
- * Admission is Connection's own: the Host/Origin fence plus the signed browser
- * session, exactly what the shared `/api` channel applies. The route itself is
- * mounted by this plugin — `connection.rpc.handle()` cannot be used here,
- * because it registers from the Connection service's context, which does not
- * inject `webServer`, and so throws `cannot get property "webServer" without
- * inject` for any third-party row.
+ * Two carriers, one handler:
+ *
+ *  - DSH 0.3 and later authenticate the route before calling it (`auth:
+ *    'required'`) and hand the admitted Peer in. That Peer is used directly; a
+ *    route handler must not re-authenticate on those releases.
+ *  - DSH 0.2.x gave a named route no Peer and left admission to the handler, so
+ *    the request is admitted with `connection.admit()` — the contract that
+ *    release still documents.
+ *
+ * The discriminator is the Peer itself: a carrier that admits routes always
+ * supplies one, and a carrier that does not never does.
+ *
+ * The route is mounted here rather than declared through `connection.rpc.handle()`
+ * because that helper registers from the Connection service's own context,
+ * which throws `cannot get property "webServer" without inject` for a
+ * third-party row.
  * @param ctx - host context.
  * @param request - node:http request.
  * @param response - node:http response.
+ * @param peer - the Peer the carrier admitted, or undefined when it had none.
  * @param dispatch - endpoint handler returning the `{ ok, value }` result.
  */
-async function serveChannel(ctx, request, response, dispatch) {
+async function serveChannel(ctx, request, response, peer, dispatch) {
   const reply = (status, body) => {
     response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
     response.end(JSON.stringify(body))
   }
-  const admission = ctx.connection.admit(request)
-  if ('rejection' in admission) {
-    response.writeHead(admission.rejection)
-    response.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
+
+  let admitted = peer
+  if (admitted === undefined) {
+    // Old carrier: no Peer, so admission is ours. Every failure below answers
+    // JSON — an exception escaping here would reach the HTTP carrier, which
+    // answers a thrown handler with a bare status 400 and no body at all.
+    let admission
+    try {
+      admission = ctx.connection?.admit?.(request)
+    } catch (error) {
+      reply(500, {
+        ok: false,
+        error: {
+          code: 'backlog/admission-failed',
+          message: `backlog: connection.admit failed: ${error instanceof Error ? error.message : String(error)}`,
+          details: {},
+        },
+      })
+      return
+    }
+    if (admission !== undefined && 'rejection' in admission) {
+      reply(admission.rejection, {
+        ok: false,
+        error: {
+          code: 'backlog/unauthenticated',
+          message: `backlog: admission rejected this request (${String(admission.rejection)})`,
+          details: {},
+        },
+      })
+      return
+    }
+    admitted = admission?.peer
+  }
+  // Fail closed: a request neither carrier admitted must not reach the endpoints.
+  if (admitted === undefined) {
+    reply(401, {
+      ok: false,
+      error: {
+        code: 'backlog/unauthenticated',
+        message: 'backlog: no admitted peer (DSH 0.3+ passes one to the route; DSH 0.2.x needs connection.admit)',
+        details: {},
+      },
+    })
+    return
+  }
+  if (admitted.principal?.kind !== 'owner') {
+    reply(403, {
+      ok: false,
+      error: { code: 'backlog/forbidden', message: 'backlog: owner peer required', details: {} },
+    })
     return
   }
   if (request.method !== 'POST') {
@@ -743,8 +801,8 @@ async function serveChannel(ctx, request, response, dispatch) {
  * @param config - bundle row config (`executablePath`, `basePort`, `portTries`, `readyTimeoutMs`).
  */
 export function apply(ctx, config) {
-  if (ctx.connection === undefined || ctx.webServer === undefined) {
-    ctx.logger?.warn?.('backlog: connection or webServer is absent; the Backlog tab cannot reach the Host')
+  if (ctx.webServer === undefined) {
+    ctx.logger?.warn?.('backlog: webServer is absent; the Backlog tab cannot reach the Host')
     return
   }
 
@@ -765,7 +823,7 @@ export function apply(ctx, config) {
     }
   }
 
-  const guarded = async (endpoint, payload, signal, peer) => {
+  const guarded = async (endpoint, payload) => {
     try {
       return await dispatch(endpoint, payload)
     } catch (error) {
@@ -782,13 +840,17 @@ export function apply(ctx, config) {
 
   // Mounted here rather than through `connection.rpc.handle()`: that helper
   // registers from the Connection service's own context, which does not inject
-  // `webServer`, so it fails for a third-party row. The prefix route is
-  // authenticated inside `serveChannel` with the same admission Connection uses.
+  // `webServer`, so it fails for a third-party row.
+  //
+  // No `auth` field on purpose: a DSH 0.3+ carrier already defaults a named
+  // route to `required`, so stating it changes nothing there, while the field
+  // only exists from 0.2.2-rc.2 — an older 0.2.x carrier is handed no property
+  // it does not know, and `serveChannel` admits those requests itself.
   ctx.effect(() => {
     return ctx.webServer.register({
       kind: 'prefix',
       path: CHANNEL,
-      handler: (request, response) => serveChannel(ctx, request, response, guarded),
+      handler: (request, response, peer) => serveChannel(ctx, request, response, peer, guarded),
     })
   }, 'backlog: channel route')
 
